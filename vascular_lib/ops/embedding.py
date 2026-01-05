@@ -371,7 +371,6 @@ def embed_tree_as_negative_space(
     del aligned_tree_mask
     
     solid_mask = domain_mask & (~void_mask)
-    del domain_mask
     
     print(f"Void mask: {void_mask.sum()} voxels")
     print(f"Solid mask: {solid_mask.sum()} voxels")
@@ -533,6 +532,8 @@ def embed_tree_as_negative_space(
             print("WARNING: Cannot generate shell - void mask is empty")
             print("  The tree was not successfully voxelized in the domain")
             print("  See warnings above for tree mask alignment issues")
+    
+    del domain_mask
     
     result['metadata'] = {
         'voxel_pitch': voxel_pitch,
