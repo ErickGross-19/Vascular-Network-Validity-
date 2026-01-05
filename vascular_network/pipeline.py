@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Optional, Sequence, Any, List, Tuple
 import numpy as np
 import networkx as nx
+from scipy import ndimage
 from scipy.ndimage import distance_transform_edt
 from skimage.measure import marching_cubes
 import trimesh
@@ -21,6 +22,7 @@ def make_scaffold_shell_from_fluid(
     fluid_mask: np.ndarray,
     pitch: float,
     wall_thickness: float = 0.4,
+    use_morphological: bool = True,
 ):
     """
     Build a scaffold as a narrow shell around the fluid domain.
@@ -33,26 +35,41 @@ def make_scaffold_shell_from_fluid(
         Voxel size in world units (mm, etc.).
     wall_thickness : float
         Desired wall thickness of the scaffold around channels.
+    use_morphological : bool
+        If True (default), use morphological dilation which is much more
+        memory-efficient. If False, use distance_transform_edt which gives
+        continuous thickness but allocates a full float64 grid.
 
     Returns
     -------
     scaffold_mesh : trimesh.Trimesh
         Mesh of the scaffold shell (no big filled-in regions).
     """
-    dist_vox = distance_transform_edt(~fluid_mask)
-    dist = dist_vox * pitch
-
-    shell_mask = (~fluid_mask) & (dist <= wall_thickness)
+    th_vox = max(1, int(np.ceil(wall_thickness / pitch)))
+    
+    if use_morphological:
+        dilated = ndimage.binary_dilation(fluid_mask, iterations=th_vox)
+        shell_mask = dilated & (~fluid_mask)
+        del dilated
+    else:
+        dist_vox = distance_transform_edt(~fluid_mask)
+        dist = dist_vox * pitch
+        del dist_vox
+        shell_mask = (~fluid_mask) & (dist <= wall_thickness)
+        del dist
 
     if not shell_mask.any():
         raise RuntimeError("Shell mask is empty; try increasing wall_thickness.")
 
     vol_uint8 = shell_mask.astype(np.uint8)
+    del shell_mask
+    
     verts, faces, _, _ = marching_cubes(
         volume=vol_uint8,
         level=0.5,
         spacing=(pitch, pitch, pitch),
     )
+    del vol_uint8
 
     scaffold_mesh = trimesh.Trimesh(
         vertices=verts,
