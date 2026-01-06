@@ -61,6 +61,62 @@ def _voxelized_with_retry(
     ) from last_exc
 
 
+def _compute_ellipsoid_mask_slicewise(
+    grid_shape: np.ndarray,
+    domain_min_padded: np.ndarray,
+    voxel_pitch: float,
+    center: np.ndarray,
+    radii: np.ndarray,
+) -> np.ndarray:
+    """
+    Compute ellipsoid mask slice-by-slice to avoid allocating 3 full float64 meshgrid arrays.
+    
+    This reduces peak memory from 3*N*8 bytes (three float64 grids) to N/grid_shape[0]*8 bytes
+    (one 2D float64 slice at a time), where N is the total number of voxels.
+    
+    Parameters
+    ----------
+    grid_shape : np.ndarray
+        Shape of the output mask (nx, ny, nz)
+    domain_min_padded : np.ndarray
+        Lower corner of the padded domain
+    voxel_pitch : float
+        Voxel size
+    center : np.ndarray
+        Center of ellipsoid (x, y, z)
+    radii : np.ndarray
+        Semi-axes of ellipsoid (a, b, c)
+        
+    Returns
+    -------
+    np.ndarray
+        Boolean mask where True indicates inside ellipsoid
+    """
+    mask = np.zeros(grid_shape, dtype=bool)
+    
+    y = np.linspace(
+        domain_min_padded[1],
+        domain_min_padded[1] + grid_shape[1] * voxel_pitch,
+        grid_shape[1]
+    )
+    z = np.linspace(
+        domain_min_padded[2],
+        domain_min_padded[2] + grid_shape[2] * voxel_pitch,
+        grid_shape[2]
+    )
+    
+    y_term = ((y - center[1]) / radii[1]) ** 2
+    z_term = ((z - center[2]) / radii[2]) ** 2
+    yz_sum = y_term[:, np.newaxis] + z_term[np.newaxis, :]
+    
+    for i in range(grid_shape[0]):
+        x_val = domain_min_padded[0] + i * voxel_pitch
+        x_term = ((x_val - center[0]) / radii[0]) ** 2
+        mask[i, :, :] = (x_term + yz_sum) <= 1.0
+    
+    return mask
+
+
 def embed_tree_as_negative_space(
     tree_stl_path: Union[str, Path],
     domain: DomainSpec,
@@ -73,6 +129,7 @@ def embed_tree_as_negative_space(
     shell_thickness: float = 2.0,
     stl_units: str = "auto",
     geometry_units: str = CANONICAL_UNIT,
+    use_morphological_shell: bool = True,
 ) -> Dict[str, Optional[trimesh.Trimesh]]:
     """
     Embed a vascular tree STL mesh into a domain as negative space (void).
@@ -109,6 +166,10 @@ def embed_tree_as_negative_space(
         'auto' will attempt to detect based on bounding box size
     geometry_units : str
         Units for domain and output geometry ('mm', 'm', 'cm'). Default: 'mm'
+    use_morphological_shell : bool
+        If True (default), use morphological dilation for shell generation which
+        is much more memory-efficient. If False, use distance_transform_edt which
+        gives continuous thickness in world units but allocates a full float64 grid.
     
     Returns
     -------
@@ -217,18 +278,9 @@ def embed_tree_as_negative_space(
         center = np.array([domain.center.x, domain.center.y, domain.center.z])
         radii = np.array([domain.semi_axis_a, domain.semi_axis_b, domain.semi_axis_c])
         
-        x = np.linspace(domain_min_padded[0], domain_min_padded[0] + grid_shape_padded[0] * voxel_pitch, grid_shape_padded[0])
-        y = np.linspace(domain_min_padded[1], domain_min_padded[1] + grid_shape_padded[1] * voxel_pitch, grid_shape_padded[1])
-        z = np.linspace(domain_min_padded[2], domain_min_padded[2] + grid_shape_padded[2] * voxel_pitch, grid_shape_padded[2])
-        
-        xx, yy, zz = np.meshgrid(x, y, z, indexing='ij')
-        
-        ellipsoid_eq = (
-            ((xx - center[0]) / radii[0]) ** 2 +
-            ((yy - center[1]) / radii[1]) ** 2 +
-            ((zz - center[2]) / radii[2]) ** 2
+        domain_mask = _compute_ellipsoid_mask_slicewise(
+            grid_shape_padded, domain_min_padded, voxel_pitch, center, radii
         )
-        domain_mask = ellipsoid_eq <= 1.0
     
     print(f"Domain mask: {domain_mask.sum()} voxels ({100 * domain_mask.sum() / domain_mask.size:.1f}%)")
     
@@ -293,6 +345,8 @@ def embed_tree_as_negative_space(
     
     print(f"Tree mask: {aligned_tree_mask.sum()} voxels ({100 * aligned_tree_mask.sum() / aligned_tree_mask.size:.1f}%)")
     
+    del tree_voxels, tree_mask
+    
     if aligned_tree_mask.sum() == 0 and np.all(copy_size > 0):
         print(f"WARNING: Tree disappeared during voxelization!")
         print(f"  Voxel pitch ({voxel_pitch} mm) may be too coarse for thin vessels")
@@ -309,7 +363,12 @@ def embed_tree_as_negative_space(
         )
         print(f"After dilation: {aligned_tree_mask.sum()} voxels")
     
-    void_mask = aligned_tree_mask & domain_mask
+    domain_voxel_count = int(domain_mask.sum())
+    
+    aligned_tree_mask &= domain_mask
+    tree_voxel_count = int(aligned_tree_mask.sum())
+    void_mask = aligned_tree_mask
+    del aligned_tree_mask
     
     solid_mask = domain_mask & (~void_mask)
     
@@ -408,16 +467,21 @@ def embed_tree_as_negative_space(
         th_vox = max(1, int(np.ceil(effective_thickness / voxel_pitch)))
         print(f"  Shell thickness: {th_vox} voxels ({effective_thickness} mm)")
         
-        dist_from_void = ndimage.distance_transform_edt(
-            ~void_mask,
-            sampling=(voxel_pitch, voxel_pitch, voxel_pitch)
-        )
-        
-        shell_mask = (dist_from_void <= effective_thickness) & domain_mask & (~void_mask)
-        
-        if not shell_mask.any() and th_vox >= 1:
-            print(f"  EDT-based shell is empty, using morphological fallback...")
+        if use_morphological_shell:
+            print(f"  Using morphological dilation (memory-efficient mode)...")
             shell_mask = ndimage.binary_dilation(void_mask, iterations=th_vox) & domain_mask & (~void_mask)
+        else:
+            print(f"  Using EDT-based shell (continuous thickness mode)...")
+            dist_from_void = ndimage.distance_transform_edt(
+                ~void_mask,
+                sampling=(voxel_pitch, voxel_pitch, voxel_pitch)
+            )
+            shell_mask = (dist_from_void <= effective_thickness) & domain_mask & (~void_mask)
+            del dist_from_void
+            
+            if not shell_mask.any() and th_vox >= 1:
+                print(f"  EDT-based shell is empty, using morphological fallback...")
+                shell_mask = ndimage.binary_dilation(void_mask, iterations=th_vox) & domain_mask & (~void_mask)
         
         if shell_mask.any():
             print(f"  Shell mask: {shell_mask.sum()} voxels")
@@ -469,6 +533,8 @@ def embed_tree_as_negative_space(
             print("  The tree was not successfully voxelized in the domain")
             print("  See warnings above for tree mask alignment issues")
     
+    del domain_mask
+    
     result['metadata'] = {
         'voxel_pitch': voxel_pitch,
         'grid_shape': grid_shape_padded.tolist(),
@@ -485,8 +551,8 @@ def embed_tree_as_negative_space(
             'max': tree_max.tolist(),
         },
         'voxel_counts': {
-            'domain': int(domain_mask.sum()),
-            'tree': int(aligned_tree_mask.sum()),
+            'domain': domain_voxel_count,
+            'tree': tree_voxel_count,
             'void': int(void_mask.sum()),
             'solid': int(solid_mask.sum()),
         },

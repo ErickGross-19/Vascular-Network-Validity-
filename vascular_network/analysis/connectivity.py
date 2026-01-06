@@ -83,20 +83,21 @@ def analyze_connectivity_voxel(
     component_sizes = ndimage.sum(fluid_mask, labels, index=range(1, num_labels + 1))
     component_sizes = [int(s) for s in component_sizes]
 
-    port_mask = np.zeros_like(fluid_mask, dtype=bool)
-    port_mask[0, :, :] |= fluid_mask[0, :, :]
-    port_mask[-1, :, :] |= fluid_mask[-1, :, :]
-    port_mask[:, 0, :] |= fluid_mask[:, 0, :]
-    port_mask[:, -1, :] |= fluid_mask[:, -1, :]
-    port_mask[:, :, 0] |= fluid_mask[:, :, 0]
-    port_mask[:, :, -1] |= fluid_mask[:, :, -1]
-
-    port_labels = np.unique(labels[port_mask & (labels > 0)])
-    port_labels = [int(l) for l in port_labels if l != 0]
+    port_labels_set = set()
+    for face_slice in [
+        labels[0, :, :],
+        labels[-1, :, :],
+        labels[:, 0, :],
+        labels[:, -1, :],
+        labels[:, :, 0],
+        labels[:, :, -1],
+    ]:
+        port_labels_set.update(np.unique(face_slice))
+    port_labels_set.discard(0)
+    port_labels = sorted(list(port_labels_set))
 
     if len(port_labels) > 0:
-        reachable_mask = np.isin(labels, port_labels)
-        reachable_voxels = int(reachable_mask.sum())
+        reachable_voxels = sum(component_sizes[l - 1] for l in port_labels)
         reachable_fraction = reachable_voxels / num_fluid_voxels
     else:
         reachable_voxels = 0

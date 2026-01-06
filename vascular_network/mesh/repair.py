@@ -91,6 +91,7 @@ def voxel_remesh_and_smooth(
 
     vox_filled = vox.fill()
     fluid_mask = vox_filled.matrix.astype(bool)
+    del vox, vox_filled
 
     if not fluid_mask.any():
         raise RuntimeError(
@@ -104,13 +105,15 @@ def voxel_remesh_and_smooth(
     print(f"[voxel_remesh_and_smooth] Initial voxelization: {initial_filled} voxels ({filled_fraction:.2%})")
 
     structure = ndimage.generate_binary_structure(3, 1)
-    labels, num_labels = ndimage.label(fluid_mask, structure=structure)
+    labels = np.zeros(fluid_mask.shape, dtype=np.int32)
+    num_labels = ndimage.label(fluid_mask, structure=structure, output=labels)[1]
     if num_labels > 1:
         sizes = ndimage.sum(fluid_mask, labels, index=range(1, num_labels + 1))
         largest_label = 1 + int(np.argmax(sizes))
         fluid_mask = labels == largest_label
         after_component = np.count_nonzero(fluid_mask)
         print(f"[voxel_remesh_and_smooth] After keeping largest component: {after_component} voxels")
+    del labels
 
     if closing_iters > 0:
         print(f"[voxel_remesh_and_smooth] Applying binary closing ({closing_iters} iterations)...")
